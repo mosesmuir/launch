@@ -1,0 +1,76 @@
+#!/bin/bash
+set -euo pipefail
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+tool="$(cd "$(dirname "$0")" && pwd)/launch"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+git init -q -b main
+git config user.name Demo
+git config user.email demo@example.org
+git commit -qm start --allow-empty
+merge() {
+    git switch -qc "$1"
+    mkdir -p site
+    printf '<h1>%s</h1>\n' "$1" > site/index.html
+    sha256sum site/index.html > SHA256SUMS
+    git add site SHA256SUMS
+    git commit -qm "$1"
+    head=$(git rev-parse HEAD)
+    git switch -q main
+    git merge -q --no-ff -m "Merge $1" "$1"
+}
+reject() {
+    if "$tool" "$@"; then echo 'Unexpected acceptance' >&2; exit 1; fi
+}
+live=.git/launch/current/index.html
+merge first
+"$tool" -n --expect "$head"
+test ! -e "$live"
+"$tool" -c --expect "$head"
+"$tool" -y
+grep -Fx '<h1>first</h1>' "$live"
+merge second
+"$tool" -c --expect "$head"
+"$tool" -y
+grep -Fx '<h1>second</h1>' "$live"
+"$tool" -r -c
+"$tool" -r -y
+grep -Fx '<h1>first</h1>' "$live"
+"$tool" -v
+if [[ ${1:-} == --test ]]; then
+    echo 'Expect STOP for each negative test'
+    reject -y
+    reject -n --expect "$(git rev-parse main)"
+    "$tool" -c
+    sed -i -E 's/"created": [0-9.]+/"created": 0/' .git/launch/review
+    reject -y
+    reject -y
+    "$tool" -c
+    reject -r -y
+    reject -y
+    "$tool" -c
+    merge third
+    reject -y
+    echo changed >> "$live"
+    reject -v
+    reject -n
+    printf '<h1>first</h1>\n' > "$live"
+    git switch -qc bad
+    echo extra > site/extra
+    git add site
+    git commit -qm extra
+    git switch -q main
+    git merge -q --no-ff -m extra bad
+    reject -n
+    git switch -qc link
+    ln -s index.html site/link
+    git add site
+    git commit -qm link
+    git switch -q main
+    git merge -q --no-ff -m link link
+    reject -n
+    "$tool" -v
+fi
+echo 'PASS · removing temporary repository'

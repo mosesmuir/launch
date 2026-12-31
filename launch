@@ -1,0 +1,223 @@
+#!/usr/bin/python3 -I
+"""Review static releases from a trusted local Git repository."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+LOGO = r"""    __                      __
+   / /___ ___  ______  ____/ /_
+  / / __ `/ / / / __ \/ __/ __ \
+ / / /_/ / /_/ / / / / /_/ / / /
+/_/\__,_/\__,_/_/ /_/\__/_/ /_/
+
+                     @mosesmuir
+
+"""
+TTL = 300
+
+
+def need(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+
+def digest(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+
+def fresh(record, binding):
+    need(record and record["binding"] == binding
+         and 0 <= time.time() - record["created"] < TTL,
+         'Missing, changed or expired preflight. Review ./launch -c again.')
+
+
+def git(*args):
+    return sp.run(['/usr/bin/git', '--no-replace-objects', *args],
+                  check=True, stdout=sp.PIPE, timeout=30,
+                  env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C',
+                       'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+                       'GIT_TERMINAL_PROMPT': '0'}).stdout
+
+
+def contents(commit):
+    need(re.fullmatch('[0-9a-f]{40}', commit), 'Expected a full Git commit ID')
+    files = {}
+    total = 0
+    for entry in git('ls-tree', '-rz', commit, '--', 'site', 'SHA256SUMS').split(b'\0'):
+        if not entry:
+            continue
+        meta, name = entry.decode('ascii').split('\t', 1)
+        mode, kind, oid = meta.split()
+        need(mode == '100644' and kind == 'blob', 'Require ordinary files')
+        need(name == 'SHA256SUMS' or re.fullmatch(
+            r'site/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*', name),
+            'Unsupported path')
+        size = int(git('cat-file', '-s', oid))
+        total += size
+        need(len(files) < 501 and size <= 8388608 and total <= 33554432, 'Size limit')
+        files[name] = git('cat-file', 'blob', oid)
+    manifest = files.pop('SHA256SUMS', None)
+    need('site/index.html' in files and manifest == ''.join(
+        f'{digest(files[k])}  {k}\n' for k in sorted(files)).encode(), 'Inventory mismatch')
+    return {k[5:]: v for k, v in files.items()}
+
+
+def verify(folder, files):
+    need(folder.is_dir() and not folder.is_symlink(), 'Invalid release directory')
+    actual = {}
+    for path in folder.rglob('*'):
+        need(not path.is_symlink(), 'Unexpected link')
+        if not path.is_dir():
+            need(path.is_file(), 'Unexpected object')
+            actual[path.relative_to(folder).as_posix()] = path.read_bytes()
+    need(actual == files, 'Release differs from Git')
+
+
+MISSION_ART = r"""
+      /\                  __n__n__
+     /  \          .------`-\0x/-'
+    | MM |        /  $$  $$ (oo)
+    |    |       / \$$ __   ./
+   /|____|\         |//W  \|/
+  /_  ||  _\        |||   |||
+     /  \                       m00.
+    /_/\_\
+"""
+
+
+def mission(preview=False):
+    print(MISSION_ART)
+    if preview:
+        print('  simulation only')
+    else:
+        print('  Houston, we have integrity.')
+
+
+def run(a, root):
+    current = root / 'current'
+    ticket = root / 'review'
+    old = previous = tx = None
+    live = {}
+    if current.is_symlink():
+        tx = os.readlink(current)
+        need(re.fullmatch(r'release-[a-z0-9_]+/site', tx), 'Unexpected pointer')
+        folder = root / tx
+        need(not folder.parent.is_symlink(), 'Unexpected release link')
+        old, previous = json.loads((folder.parent / 'ids').read_text())
+        live = contents(old)
+        verify(folder, live)
+        print('Live    ', old)
+    else:
+        need(not current.exists(), 'Unexpected current path')
+    if a.verify:
+        need(old, 'Nothing published')
+        print(len(live), 'local files verified')
+        return mission()
+
+    if a.rollback:
+        need(previous, 'No previous release')
+        new = previous
+        head = None
+    else:
+        new = git('rev-parse', '--verify', 'refs/heads/main^{commit}').decode().strip()
+        parents = git('rev-list', '--parents', '-1', new).decode().split()[1:]
+        need(len(parents) == 2, 'Expected a two-parent merge on main')
+        head = parents[1]
+        need(not a.expect or head == a.expect, 'Unexpected PR head')
+        git('diff', '--no-ext-diff', '--no-textconv', '--exit-code', '--quiet',
+            head, new, '--', 'site', 'SHA256SUMS')
+        if old:
+            git('merge-base', '--is-ancestor', old, new)
+        print('PR head ', head)
+    need(new != old, 'Already current')
+    files = contents(new)
+    print('Rollback' if a.rollback else 'Merge   ', new)
+    for name in sorted(live.keys() | files.keys()):
+        if files.get(name) != live.get(name):
+            print('D' if name not in files else 'A' if name not in live else 'M', name)
+    binding = [tx, old, new, head, a.rollback]
+    if a.codes:
+        ticket.write_text(json.dumps(dict(binding=binding, created=time.time())))
+        print('Reviewed IDs saved for five minutes. No publication.')
+        return
+    if a.yes:
+        need(ticket.is_file(), 'Run ./launch -c first')
+        record = json.loads(ticket.read_text())
+        ticket.unlink()
+        fresh(record, binding)
+    elif not a.dry_run:
+        need(sys.stdin.isatty(), 'Interactive terminal required')
+        if input('Switch current? [y/N] ').strip().lower() != 'y':
+            print('Cancelled.')
+            return
+    stage = Path(tempfile.mkdtemp(prefix='release-', dir=root))
+    try:
+        dest = stage / 'site'
+        for name, data in files.items():
+            path = dest / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        verify(dest, files)
+        if a.dry_run:
+            print('Rehearsal passed. No publication.')
+            return
+        (stage / 'ids').write_text(json.dumps([new, old]))
+        ticket.unlink(missing_ok=True)
+        link = stage / 'next'
+        link.symlink_to(stage.name + '/site')
+        os.replace(link, current)
+    finally:
+        if a.dry_run:
+            shutil.rmtree(stage)
+    print('Switched current. Checking local files.')
+    verify(current.resolve(strict=True), files)
+    mission()
+
+
+def main():
+    p = argparse.ArgumentParser(description=LOGO + __doc__, allow_abbrev=False,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--version', action='version', version='Launch 0.1.0')
+    group = p.add_mutually_exclusive_group()
+    for flags, label in [
+        (('-n', '--dry-run'), 'write and check a temporary copy'),
+        (('-c', '--codes'), 'save the plan for five minutes'),
+        (('-y', '--yes'), 'consume one matching plan'),
+        (('-v', '--verify'), 'check local files against Git'),
+        (('-moo', '--moo'), 'preview the local success art')]:
+        group.add_argument(*flags, action='store_true', help=label)
+    p.add_argument('-r', '--rollback', action='store_true', help='restore previous content')
+    p.add_argument('--expect', metavar='SHA', help='pin the reviewed second parent')
+    a = p.parse_args()
+    if (a.rollback and a.expect) or ((a.verify or a.moo) and len(sys.argv) != 2):
+        p.error('Incompatible options')
+    if a.moo:
+        return mission(True)
+    need(git('rev-parse', '--show-prefix') == b'\n', 'Run from repository root')
+    root = Path(git('rev-parse', '--absolute-git-dir').decode().rstrip('\n')) / 'launch'
+    root.mkdir(mode=0o700, exist_ok=True)
+    info = root.lstat()
+    need(not root.is_symlink() and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+         'Need private state directory')
+    with (root / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run(a, root)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, EOFError, sp.SubprocessError) as error:
+        sys.exit(f'STOP {error}')
