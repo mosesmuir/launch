@@ -23,6 +23,75 @@ two versions, restores the first and verifies its bytes. It removes the
 temporary repository on exit. The tests print expected STOP messages.
 Look for PASS at the end. No account, network or web server required.
 
+## Example · publish a page and a directory
+
+From the Launch clone, run this in a Bash subshell. It creates a temporary
+Git repository and removes it on exit. No remote or credentials are needed.
+
+```bash
+(
+  set -eu
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+  tool="$PWD/launch"
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cd "$work"
+  git init -q -b main
+  git config user.name Demo
+  git config user.email demo@example.org
+  git commit -qm "Start" --allow-empty
+  git switch -qc pages
+  mkdir -p public/docs
+  echo "Home" > public/index.html
+  echo "Guide" > public/docs/guide.html
+  echo "Draft" > public/draft.html
+  git add public
+  git commit -qm "Add pages"
+  "$tool" manifest --source public > SHA256SUMS
+  git add SHA256SUMS
+  git commit -qm "Record checksums"
+  head=$(git rev-parse HEAD)
+  git switch -q main
+  git merge -q --no-ff -m "Merge pages" pages
+
+  "$tool" init --source public --yes index.html docs
+  "$tool" scan
+  "$tool" -n --expect "$head"
+  "$tool" -c --expect "$head"
+  "$tool" -y
+  "$tool" -v
+  test -f .git/launch/current/docs/guide.html
+  test ! -e .git/launch/current/draft.html
+)
+```
+
+Look for `Unapproved draft.html` and `2 local files verified`. The draft
+is in the Git commit and the checksum manifest, but outside the release.
+The example applies its own plan immediately in a disposable repository.
+For real changes, review the plan before invoking `-y`.
+
+## Command reference
+
+Run `launch --help` or `launch init --help` for help in the terminal.
+
+| Command or option | Effect |
+| --- | --- |
+| `launch` | Review and confirm a local switch. Enter cancels. |
+| `init [--source DIR] [PATH ...]` | Choose the initial files from local main. Default directory is `site`. |
+| `add [PATH ...]` / `remove [PATH ...]` | Edit the local list. Directories expand once. |
+| `init`, `add`, `remove` with `-y` / `--yes` | Save explicit paths without prompting. No release. |
+| `config` / `scan` | Show the selection or compare it with local main. |
+| `manifest [--source DIR]` | Write checksums for the full source at HEAD to standard output. |
+| `-n`, `--dry-run` | Rehearse without changing the live pointer. |
+| `-c`, `--codes` | Save a single-use release plan for five minutes. |
+| `-y`, `--yes` | Apply a matching release plan. This changes the live pointer. |
+| `--expect SHA` | Require the reviewed 40-character second-parent ID for a forward release. |
+| `-r`, `--rollback` | Restore previous content. Can be paired with one of `-n`, `-c` or `-y`. |
+| `-v`, `--verify` | Check the current local release against Git. Run alone. |
+| `-moo`, `--moo` | Preview the rocket and cow. Run alone. |
+| `-h`, `--help` / `--version` | Print help or the version and exit. |
+
 ## Pick a source and its allowed files
 
 Run Launch from the root of a trusted SHA-1 Git clone. Keep the executable
@@ -34,7 +103,7 @@ For guided setup run `launch init`. Enter a source directory such as
 `public`, then type `index.html docs assets` to select a file and two
 directories. Check the expanded list. Pressing Enter at confirmation cancels.
 
-For scripts, choose **one** equivalent starting point. These commands
+For scripts, choose **one** starting point. These commands
 save a local selection without prompts. Neither publishes anything.
 
 ```sh
@@ -90,13 +159,15 @@ launch -n --expect "$REVIEWED_HEAD"
 launch -c --expect "$REVIEWED_HEAD"
 launch -y
 launch -v
-launch -r
 ```
 
-With no flags, Launch asks before switching. Enter cancels. The two-step
-alternative saves a single-use plan for five minutes. Rollback can also
-be split into `launch -r -c` and `launch -r -y`. Rolling back again
-returns to the version you just replaced.
+Review the plan printed by `launch -c` before running `launch -y`.
+With no flags, Launch asks before switching. Enter cancels.
+
+**Optional rollback** requires a previous release. Run `launch -r -n` to
+rehearse it, then `launch -r` to review and confirm. For separate review
+and execution, use `launch -r -c`, inspect the plan, then run `launch -r -y`.
+A second rollback returns to the version you just replaced.
 
 Launch compares the source directory and SHA256SUMS to the merge’s second parent.
 It stages ordinary files under .git/launch, then atomically replaces

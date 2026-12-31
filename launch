@@ -337,8 +337,21 @@ def run(a, root, policy):
 
 
 def main():
-    p = argparse.ArgumentParser(description=LOGO + __doc__, allow_abbrev=False,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    guide = """Examples (from the content repository root)
+  launch init                              choose paths interactively
+  launch init --source public --yes .       select all current files instead
+  launch scan                              find changes to the inventory
+  launch -n                                rehearse without switching
+  launch -c                                review a single-use plan
+  launch -y                                apply the reviewed plan
+
+Use launch COMMAND --help for command options. Setup --yes saves paths only.
+Directories expand once. New paths need approval. The default source is site.
+Use the same --source with init and manifest. Verification is local only."""
+    p = argparse.ArgumentParser(
+        description=LOGO + __doc__ + "\nWith no arguments, review and confirm a local release.",
+        epilog=guide, allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--version', action='version', version='Launch 0.2.0')
     group = p.add_mutually_exclusive_group()
     for flags, label in [
@@ -348,22 +361,39 @@ def main():
         (('-v', '--verify'), 'check local files against Git'),
         (('-moo', '--moo'), 'preview the local success art')]:
         group.add_argument(*flags, action='store_true', help=label)
-    p.add_argument('-r', '--rollback', action='store_true', help='restore previous content')
-    p.add_argument('--expect', metavar='SHA', help='pin the reviewed second parent')
-    commands = p.add_subparsers(dest='command')
+    p.add_argument('-r', '--rollback', action='store_true', help='restore previous content (also supports -n, -c or -y)')
+    p.add_argument('--expect', metavar='SHA', help='require the full reviewed second-parent commit ID')
+    examples = {
+        'init': 'launch init --source public --yes index.html docs',
+        'add': 'launch add --yes docs/new.html',
+        'remove': 'launch remove --yes docs/old.html',
+        'config': 'launch config',
+        'scan': 'launch scan',
+        'manifest': 'launch manifest --source public > SHA256SUMS',
+    }
+    commands = p.add_subparsers(dest='command', title='commands')
     for cmd, desc in [
         ('init', 'select files from main'), ('add', 'authorize more paths'),
         ('remove', 'withdraw paths'), ('config', 'show approved files'),
         ('scan', 'show unapproved and missing paths'),
         ('manifest', 'print SHA256SUMS for HEAD')]:
-        sub = commands.add_parser(cmd, help=desc, allow_abbrev=False)
+        detail = desc.capitalize() + '.'
+        if cmd in ('init', 'add', 'remove'):
+            detail += (' Directory selections expand once. Omit paths for a prompt.'
+                       ' Saving clears any pending plan and leaves live files alone.')
+        elif cmd == 'manifest':
+            detail += ' Includes the entire committed source, even unselected files.'
+        elif cmd == 'scan':
+            detail += ' Compares policy with local main without changing either.'
+        sub = commands.add_parser(cmd, help=desc, description=detail,
+                                  epilog='Example: ' + examples[cmd], allow_abbrev=False)
         if cmd in ('init', 'manifest'):
             sub.add_argument('--source', default='site' if cmd == 'manifest' else None,
                              help='repository-relative directory (default site)')
         if cmd in ('init', 'add', 'remove'):
             sub.add_argument('-y', '--yes', dest='save', action='store_true',
                              help='save explicit selections without prompting')
-            sub.add_argument('paths', nargs='*', help='source-relative files or directories')
+            sub.add_argument('paths', nargs='*', help='source-relative files or directories (. selects all)')
     a = p.parse_args()
     if a.command:
         if sys.argv[1] != a.command:
