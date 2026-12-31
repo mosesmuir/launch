@@ -50,27 +50,162 @@ def git(*args):
                        'GIT_TERMINAL_PROMPT': '0'}).stdout
 
 
-def contents(commit):
-    need(re.fullmatch('[0-9a-f]{40}', commit), 'Expected a full Git commit ID')
-    files = {}
-    total = 0
-    for entry in git('ls-tree', '-rz', commit, '--', 'site', 'SHA256SUMS').split(b'\0'):
-        if not entry:
+def clean_path(value):
+    value = value.removeprefix('./').removesuffix('/')
+    need(re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*',
+                      value), 'Use plain relative paths without hidden components')
+    return value
+
+
+def inventory(commit, source):
+    # Literal Git paths only. Never follow filesystem links or read the worktree.
+    source = clean_path(source)
+    prefix = source + '/'
+    entries = {}
+    for row in git('ls-tree', '-rz', commit, '--', source).split(b'\0'):
+        if not row:
             continue
-        meta, name = entry.decode('ascii').split('\t', 1)
+        meta, name = row.decode('ascii').split('\t', 1)
         mode, kind, oid = meta.split()
-        need(mode == '100644' and kind == 'blob', 'Require ordinary files')
-        need(name == 'SHA256SUMS' or re.fullmatch(
-            r'site/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*', name),
-            'Unsupported path')
+        need(name.startswith(prefix) and mode == '100644' and kind == 'blob',
+             'Require a directory of ordinary non-executable files')
+        rel = name[len(prefix):]
+        need(clean_path(rel) == rel, 'Invalid path')
+        entries[rel] = oid
+        need(len(entries) <= 500, 'Too many source files')
+    return entries
+
+
+def blobs(entries):
+    result = {}
+    total = 0
+    for name, oid in sorted(entries.items()):
         size = int(git('cat-file', '-s', oid))
         total += size
-        need(len(files) < 501 and size <= 8388608 and total <= 33554432, 'Size limit')
-        files[name] = git('cat-file', 'blob', oid)
-    manifest = files.pop('SHA256SUMS', None)
-    need('site/index.html' in files and manifest == ''.join(
-        f'{digest(files[k])}  {k}\n' for k in sorted(files)).encode(), 'Inventory mismatch')
-    return {k[5:]: v for k, v in files.items()}
+        need(size <= 8388608 and total <= 33554432, 'Size limit')
+        result[name] = git('cat-file', 'blob', oid)
+    return result
+
+
+def sums(files, source):
+    return ''.join(f'{digest(data)}  {source}/{name}\n'
+                   for name, data in sorted(files.items())).encode()
+
+
+def contents(commit, policy):
+    need(re.fullmatch('[0-9a-f]{40}', commit), 'Expected a full Git commit ID')
+    source = policy['source'] if policy else 'site'
+    files = blobs(inventory(commit, source))
+    manifest = sums(files, source)
+    need(manifest and sum(map(len, files.values())) + len(manifest) <= 33554432,
+         'Empty or oversized release')
+    row = git('ls-tree', commit, '--', 'SHA256SUMS')
+    need(row, 'Missing SHA256SUMS')
+    mode, kind, oid = row.split(b'\t')[0].split()
+    need(mode == b'100644' and kind == b'blob' and
+         int(git('cat-file', '-s', oid)) == len(manifest) and
+         git('cat-file', 'blob', oid) == manifest, 'Inventory mismatch')
+    if policy is None:
+        need('index.html' in files, 'Missing site/index.html')
+        return files
+    names = policy['files']
+    need(names and set(names) <= files.keys(), 'Approved path missing. Run launch scan')
+    return {name: files[name] for name in names}
+
+
+def main_id():
+    return git('rev-parse', '--verify', 'refs/heads/main^{commit}').decode().strip()
+
+
+def read_policy(root):
+    path = root / 'policy.json'
+    if not path.exists():
+        need(not path.is_symlink() and not (root / 'configured').exists(),
+             'Missing policy. Restore policy.json')
+        return None
+    need(not path.is_symlink() and path.is_file(), 'Invalid policy file')
+    policy = json.loads(path.read_text())
+    source, names = policy['source'], policy['files']
+    need(clean_path(source) == source and isinstance(names, list) and
+         0 < len(names) <= 500 and names == sorted(set(names)) and
+         all(clean_path(n) == n for n in names), 'Invalid policy')
+    return policy
+
+
+def expand(paths, available):
+    names = set()
+    for path in paths:
+        if path in ('.', './'):
+            names.update(available)
+            continue
+        key = clean_path(path)
+        matches = {n for n in available if n == key or n.startswith(key + '/')}
+        need(matches, 'No match for ' + key)
+        names.update(matches)
+    need(names, 'Select one or more files or directories')
+    return names
+
+
+def configure(a, root, policy):
+    cmd = a.command
+    if cmd == 'manifest':
+        source = clean_path(a.source)
+        files = blobs(inventory('HEAD', source))
+        need(files, 'No committed source files')
+        sys.stdout.buffer.write(sums(files, source))
+        return
+    need((cmd == 'init') == (policy is None),
+         'Already configured' if policy else 'Run launch init first')
+    editing = cmd in ('init', 'add', 'remove')
+    interactive = editing and not a.yes
+    if interactive:
+        need(sys.stdin.isatty(), 'Use explicit paths and --yes without a terminal')
+    if cmd == 'init':
+        source = a.source
+        if not source and interactive:
+            source = input('Source directory relative to repository [site] ') or 'site'
+        source = clean_path(source or 'site')
+    else:
+        source = policy['source']
+    before = set(policy['files']) if policy else set()
+    print('Source', source)
+    print('Local target', ascii(str(root / 'current')))
+    if cmd == 'config':
+        print(*sorted(before), sep='\n')
+        return
+    commit = main_id()
+    print('Main', commit)
+    available = set(inventory(commit, source))
+    if cmd == 'scan':
+        for name in sorted(available - before):
+            print('Unapproved', name)
+        for name in sorted(before - available):
+            print('Missing', name)
+        print(len(before & available), 'approved files present')
+        return
+    pool = before if cmd == 'remove' else available
+    paths = a.paths
+    if not paths and interactive:
+        print(*sorted(pool), sep='\n')
+        paths = input('Paths relative to source, separated by spaces (. for all) ').split()
+    chosen = expand(paths, pool)
+    after = before - chosen if cmd == 'remove' else before | chosen
+    need(after and len(after) <= 500, 'Keep between 1 and 500 approved files')
+    need(after != before, 'No changes')
+    for name in sorted(before ^ after):
+        print('+' if name in after else '-', name)
+    print(len(after), 'approved files after change')
+    if interactive and input('Save local policy? [y/N] ').strip().lower() != 'y':
+        print('Cancelled.')
+        return
+    need(main_id() == commit, 'Main moved during review')
+    new = dict(source=source, files=sorted(after))
+    with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as f:
+        json.dump(new, f, indent=2)
+    (root / 'review').unlink(missing_ok=True)
+    (root / 'configured').touch()
+    os.replace(f.name, root / 'policy.json')
+    print('Policy saved. No publication.')
 
 
 def verify(folder, files):
@@ -104,7 +239,8 @@ def mission(preview=False):
         print('  Houston, we have integrity.')
 
 
-def run(a, root):
+def run(a, root, policy):
+    live_policy = prior_policy = None
     current = root / 'current'
     ticket = root / 'review'
     old = previous = tx = None
@@ -114,8 +250,13 @@ def run(a, root):
         need(re.fullmatch(r'release-[a-z0-9_]+/site', tx), 'Unexpected pointer')
         folder = root / tx
         need(not folder.parent.is_symlink(), 'Unexpected release link')
-        old, previous = json.loads((folder.parent / 'ids').read_text())
-        live = contents(old)
+        ids = json.loads((folder.parent / 'ids').read_text())
+        if len(ids) == 2:
+            old, previous = ids
+        else:
+            old, previous, live_policy, prior_policy = ids
+            need(not live_policy or policy, 'Restore missing policy')
+        live = contents(old, live_policy)
         verify(folder, live)
         print('Live    ', old)
     else:
@@ -125,28 +266,36 @@ def run(a, root):
         print(len(live), 'local files verified')
         return mission()
 
+    need(policy is not None, 'Run launch init first')
+    target = policy
     if a.rollback:
         need(previous, 'No previous release')
         new = previous
+        target = prior_policy
         head = None
     else:
-        new = git('rev-parse', '--verify', 'refs/heads/main^{commit}').decode().strip()
+        new = main_id()
         parents = git('rev-list', '--parents', '-1', new).decode().split()[1:]
         need(len(parents) == 2, 'Expected a two-parent merge on main')
         head = parents[1]
         need(not a.expect or head == a.expect, 'Unexpected PR head')
         git('diff', '--no-ext-diff', '--no-textconv', '--exit-code', '--quiet',
-            head, new, '--', 'site', 'SHA256SUMS')
+            head, new, '--',
+            policy['source'], 'SHA256SUMS')
         if old:
             git('merge-base', '--is-ancestor', old, new)
         print('PR head ', head)
-    need(new != old, 'Already current')
-    files = contents(new)
+    need(new != old or target != live_policy, 'Already current')
+    files = contents(new, target)
+    if a.rollback:
+        source = target['source'] if target else 'site'
+        need(source == policy['source'] and files.keys() <= set(policy['files']),
+             'Rollback includes paths outside current policy')
     print('Rollback' if a.rollback else 'Merge   ', new)
     for name in sorted(live.keys() | files.keys()):
         if files.get(name) != live.get(name):
             print('D' if name not in files else 'A' if name not in live else 'M', name)
-    binding = [tx, old, new, head, a.rollback]
+    binding = [tx, old, new, head, a.rollback, policy, target]
     if a.codes:
         ticket.write_text(json.dumps(dict(binding=binding, created=time.time())))
         print('Reviewed IDs saved for five minutes. No publication.')
@@ -172,10 +321,12 @@ def run(a, root):
         if a.dry_run:
             print('Rehearsal passed. No publication.')
             return
-        (stage / 'ids').write_text(json.dumps([new, old]))
+        (stage / 'ids').write_text(json.dumps([new, old, target, live_policy]))
         ticket.unlink(missing_ok=True)
         link = stage / 'next'
         link.symlink_to(stage.name + '/site')
+        need(read_policy(root) == policy, 'Policy changed')
+        need(a.rollback or main_id() == new, 'Main moved during review')
         os.replace(link, current)
     finally:
         if a.dry_run:
@@ -188,7 +339,7 @@ def run(a, root):
 def main():
     p = argparse.ArgumentParser(description=LOGO + __doc__, allow_abbrev=False,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--version', action='version', version='Launch 0.1.0')
+    p.add_argument('--version', action='version', version='Launch 0.2.0')
     group = p.add_mutually_exclusive_group()
     for flags, label in [
         (('-n', '--dry-run'), 'write and check a temporary copy'),
@@ -199,12 +350,32 @@ def main():
         group.add_argument(*flags, action='store_true', help=label)
     p.add_argument('-r', '--rollback', action='store_true', help='restore previous content')
     p.add_argument('--expect', metavar='SHA', help='pin the reviewed second parent')
+    commands = p.add_subparsers(dest='command')
+    for cmd, desc in [
+        ('init', 'select files from main'), ('add', 'authorize more paths'),
+        ('remove', 'withdraw paths'), ('config', 'show approved files'),
+        ('scan', 'show unapproved and missing paths'),
+        ('manifest', 'print SHA256SUMS for HEAD')]:
+        sub = commands.add_parser(cmd, help=desc, allow_abbrev=False)
+        if cmd in ('init', 'manifest'):
+            sub.add_argument('--source', default='site' if cmd == 'manifest' else None,
+                             help='repository-relative directory (default site)')
+        if cmd in ('init', 'add', 'remove'):
+            sub.add_argument('-y', '--yes', dest='save', action='store_true',
+                             help='save explicit selections without prompting')
+            sub.add_argument('paths', nargs='*', help='source-relative files or directories')
     a = p.parse_args()
+    if a.command:
+        if sys.argv[1] != a.command:
+            p.error('Run setup commands separately from release flags')
+        a.yes = getattr(a, 'save', False)
     if (a.rollback and a.expect) or ((a.verify or a.moo) and len(sys.argv) != 2):
         p.error('Incompatible options')
     if a.moo:
         return mission(True)
     need(git('rev-parse', '--show-prefix') == b'\n', 'Run from repository root')
+    if a.command == 'manifest':
+        return configure(a, None, None)
     root = Path(git('rev-parse', '--absolute-git-dir').decode().rstrip('\n')) / 'launch'
     root.mkdir(mode=0o700, exist_ok=True)
     info = root.lstat()
@@ -212,12 +383,15 @@ def main():
          'Need private state directory')
     with (root / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(a, root)
+        policy = read_policy(root)
+        if a.command:
+            return configure(a, root, policy)
+        run(a, root, policy)
 
 
 if __name__ == '__main__':
     os.umask(0o077)
     try:
         main()
-    except (OSError, ValueError, TypeError, KeyError, EOFError, sp.SubprocessError) as error:
+    except (AttributeError, OSError, ValueError, TypeError, KeyError, EOFError, sp.SubprocessError) as error:
         sys.exit(f'STOP {error}')

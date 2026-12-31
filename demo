@@ -26,6 +26,11 @@ reject() {
 }
 live=.git/launch/current/index.html
 merge first
+if [[ ${1:-} == --test ]]; then
+    reject -c
+fi
+"$tool" init --yes .
+"$tool" config
 "$tool" -n --expect "$head"
 test ! -e "$live"
 "$tool" -c --expect "$head"
@@ -72,5 +77,69 @@ if [[ ${1:-} == --test ]]; then
     git merge -q --no-ff -m link link
     reject -n
     "$tool" -v
+fi
+if [[ ${1:-} == --test ]]; then
+    echo 'Testing custom source and frozen directory selection'
+    mkdir settings
+    cd settings
+    git init -q -b main
+    git config user.name Demo
+    git config user.email demo@example.org
+    git commit -qm base --allow-empty
+    publish_topic() {
+        git add public
+        git commit -qm content
+        "$tool" manifest --source public > SHA256SUMS
+        git add SHA256SUMS
+        git commit -qm sums
+        git switch -q main
+        git merge -q --no-ff -m "$1" "$1"
+    }
+    git switch -qc start
+    mkdir -p public/docs/deep
+    echo hello > public/home.html
+    echo manual > public/docs/deep/page
+    echo omit > public/draft
+    publish_topic start
+    reject init --yes --source public
+    reject init --yes --source public ../public
+    reject init --yes --source public missing
+    "$tool" init --source public --yes home.html docs/
+    reject init --yes .
+    "$tool" config
+    "$tool" -c
+    "$tool" -y
+    current=.git/launch/current
+    test -f "$current/docs/deep/page"
+    test ! -e "$current/draft"
+    git switch -qc update
+    echo added > public/docs/new
+    echo changed > public/home.html
+    publish_topic update
+    "$tool" scan | grep -Fx 'Unapproved docs/new'
+    "$tool" -c
+    "$tool" -y
+    test ! -e "$current/docs/new"
+    "$tool" -r -c
+    "$tool" add --yes docs/new
+    reject -r -y
+    "$tool" -c
+    "$tool" -y
+    test -f "$current/docs/new"
+    "$tool" remove --yes docs
+    "$tool" -v
+    "$tool" -c
+    "$tool" -y
+    test ! -e "$current/docs"
+    reject -r -c
+    reject remove --yes .
+    "$tool" add --yes docs
+    "$tool" -r -c
+    "$tool" -r -y
+    "$tool" -v
+    test -f "$current/docs/new"
+    mv .git/launch/policy.json saved
+    reject -c
+    mv saved .git/launch/policy.json
 fi
 echo 'PASS · removing temporary repository'
