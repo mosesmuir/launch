@@ -1,5 +1,9 @@
 #!/bin/bash
 set -euo pipefail
+if (( $# > 1 )) || [[ $# == 1 && $1 != --test ]]; then
+    echo 'Run ./demo or ./demo --test' >&2
+    exit 2
+fi
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 tool="$(cd "$(dirname "$0")" && pwd)/launch"
@@ -22,12 +26,22 @@ merge() {
     git merge -q --no-ff -m "Merge $1" "$1"
 }
 reject() {
-    if "$tool" "$@"; then echo 'Unexpected acceptance' >&2; exit 1; fi
+    local expected=$1 result
+    shift
+    if result=$("$tool" "$@" 2>&1); then
+        echo "Unexpected acceptance of $*" >&2
+        exit 1
+    fi
+    if [[ $result != *"STOP $expected"* ]]; then
+        printf 'Unexpected failure for %s\n%s\n' "$*" "$result" >&2
+        exit 1
+    fi
+    printf 'STOP %s\n' "$expected"
 }
 live=.git/launch/current/index.html
 merge first
 if [[ ${1:-} == --test ]]; then
-    reject -c
+    reject 'Run launch init first' -c
 fi
 "$tool" init --yes .
 "$tool" config
@@ -46,21 +60,21 @@ grep -Fx '<h1>first</h1>' "$live"
 "$tool" -v
 if [[ ${1:-} == --test ]]; then
     echo 'Expect STOP for each negative test'
-    reject -y
-    reject -n --expect "$(git rev-parse main)"
+    reject 'No saved plan' -y
+    reject 'Unexpected PR head' -n --expect "$(git rev-parse main)"
     "$tool" -c
     sed -i -E 's/"created": [0-9.]+/"created": 0/' .git/launch/review
-    reject -y
-    reject -y
+    reject 'Plan changed or expired' -y
+    reject 'No saved plan' -y
     "$tool" -c
-    reject -r -y
-    reject -y
+    reject 'Plan changed or expired' -r -y
+    reject 'No saved plan' -y
     "$tool" -c
     merge third
-    reject -y
+    reject 'Plan changed or expired' -y
     echo changed >> "$live"
-    reject -v
-    reject -n
+    reject 'Release differs from Git' -v
+    reject 'Release differs from Git' -n
     printf '<h1>first</h1>\n' > "$live"
     git switch -qc bad
     echo extra > site/extra
@@ -68,14 +82,14 @@ if [[ ${1:-} == --test ]]; then
     git commit -qm extra
     git switch -q main
     git merge -q --no-ff -m extra bad
-    reject -n
+    reject 'Inventory mismatch' -n
     git switch -qc link
     ln -s index.html site/link
     git add site
     git commit -qm link
     git switch -q main
     git merge -q --no-ff -m link link
-    reject -n
+    reject 'Require a directory of ordinary non-executable files' -n
     "$tool" -v
 fi
 if [[ ${1:-} == --test ]]; then
@@ -101,11 +115,11 @@ if [[ ${1:-} == --test ]]; then
     echo manual > public/docs/deep/page
     echo omit > public/draft
     publish_topic start
-    reject init --yes --source public
-    reject init --yes --source public ../public
-    reject init --yes --source public missing
+    reject 'Select one or more files' init --yes --source public
+    reject 'Use plain relative paths' init --yes --source public ../public
+    reject 'No match for missing' init --yes --source public missing
     "$tool" init --source public --yes home.html docs/
-    reject init --yes .
+    reject 'Already configured' init --yes .
     "$tool" config
     "$tool" -c
     "$tool" -y
@@ -122,7 +136,7 @@ if [[ ${1:-} == --test ]]; then
     test ! -e "$current/docs/new"
     "$tool" -r -c
     "$tool" add --yes docs/new
-    reject -r -y
+    reject 'No saved plan' -r -y
     "$tool" -c
     "$tool" -y
     test -f "$current/docs/new"
@@ -131,15 +145,15 @@ if [[ ${1:-} == --test ]]; then
     "$tool" -c
     "$tool" -y
     test ! -e "$current/docs"
-    reject -r -c
-    reject remove --yes .
+    reject 'Rollback includes paths outside current policy' -r -c
+    reject 'Keep between 1 and 500 approved files' remove --yes .
     "$tool" add --yes docs
     "$tool" -r -c
     "$tool" -r -y
     "$tool" -v
     test -f "$current/docs/new"
     mv .git/launch/policy.json saved
-    reject -c
+    reject 'Missing policy' -c
     mv saved .git/launch/policy.json
 fi
 echo 'PASS · removing temporary repository'
